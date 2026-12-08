@@ -16,7 +16,7 @@
 __author__ = "Martin Bustos <fronkongames@gmail.com>"
 __copyright__ = "Copyright 2022, Martin Bustos"
 __license__ = "MIT"
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 __email__ = "fronkongames@gmail.com"
 
 import sys
@@ -50,6 +50,11 @@ def WriteStringArray(app, key):
 
   text = ','.join(values)
   return f'"{text}"'
+
+def WriteNumberArray(app, key):
+  if key not in app or app[key] is None:
+    return '""'
+  return '"' + ','.join(str(value) for value in app[key]) + '"'
 
 def WriteKey(app, key, default = '0'):
   return str(app[key]) if key in app else default
@@ -112,7 +117,13 @@ if os.path.exists(filename):
       'Genres',
       'Tags',
       'Screenshots',
-      'Movies'
+      'Movies',
+      'Initial price',
+      'Discount percent',
+      'Content descriptors',
+      'Last updated',
+      'Uses AI',
+      'AI disclosure'
     ]
 
     fout.write(','.join(header) + '\n')
@@ -161,7 +172,13 @@ if os.path.exists(filename):
       data += f"{WriteStringArray(app, 'genres')},"
       data += f"{WriteStringArray(app, 'tags')},"
       data += f"{WriteStringArray(app, 'screenshots')},"
-      data += f"{WriteStringArray(app, 'movies')}"
+      data += f"{WriteStringArray(app, 'movies')},"
+      data += f"{WriteKey(app, 'initial_price', '')},"
+      data += f"{WriteKey(app, 'discount_percent', '')},"
+      data += f"{WriteNumberArray(app, 'content_descriptors')},"
+      data += f"{WriteString(app, 'last_updated')},"
+      data += f"{WriteKey(app, 'uses_ai', '')},"
+      data += f"{WriteString(app, 'ai_disclosure')}"
       data += "\n"
 
       fout.write(data)

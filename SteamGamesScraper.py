@@ -16,7 +16,7 @@
 __author__    = "Martin Bustos <fronkongames@gmail.com>"
 __copyright__ = "Copyright 2022, Martin Bustos"
 __license__   = "MIT"
-__version__   = "1.4.0"
+__version__   = "1.5.0"
 __email__     = "fronkongames@gmail.com"
 
 import sys
@@ -46,6 +46,13 @@ DEFAULT_AUTOSAVE = 100
 DEFAULT_TIMEOUT  = 10
 DEFAULT_CURRENCY = 'us'
 DEFAULT_LANGUAGE = 'en'
+TRANSIENT_REASONS = ('bad_response', 'exception')  # Not saved in discarded, retried next run
+MAX_CONSECUTIVE_FAILURES = 10  # Stop the session if Steam keeps failing
+AI_BATCH_SIZE    = 100   # Apps per IStoreBrowseService/GetItems request
+DEFAULT_REFRESH  = 0     # Games already in the dataset to re-scrape each run (oldest first)
+STEAMSPY_FIELDS  = ['user_score', 'score_rank', 'positive', 'negative', 'estimated_owners',
+                    'average_playtime_forever', 'average_playtime_2weeks', 'median_playtime_forever',
+                    'median_playtime_2weeks', 'discount', 'peak_ccu', 'tags']
 LOG_ICON         = ['i', 'W', 'E', '!']
 INFO             = 0
 WARNING          = 1
@@ -99,47 +106,42 @@ def PriceToFloat(price, decimals=2):
 
 def DoRequest(url, parameters=None, retryTime=5, successCount=0, errorCount=0, retries=0):
   '''
-  Makes a Web request. If an error occurs, retry.
+  Makes a Web request. If an error occurs, retry with exponential backoff.
+
+  Returns the response on HTTP 200, or None when the request keeps failing
+  (the caller decides what to do; the session is never killed from here).
+  HTTP 429 honours Retry-After (minimum 60 seconds). 'retries' == 0 means
+  retry forever. successCount/errorCount are kept for compatibility.
   '''
-  response = None
-  try:
-    response = session.get(url=url, params=parameters, timeout=DEFAULT_TIMEOUT)
-  except (requests.exceptions.HTTPError, requests.exceptions.ConnectionError,
-          requests.exceptions.Timeout, requests.exceptions.RequestException,
-          SSLError) as ex:
-    Log(EXCEPTION, f'An exception of type {type(ex).__name__} occurred.')
+  wait = max(1.0, retryTime)
+  attempt = 0
+  while True:
+    attempt += 1
     response = None
-
-  if response and response.status_code == 200:
-    errorCount = 0
-    successCount += 1
-    if successCount > retryTime:
-      retryTime = max(1.5, retryTime / 2)
-      successCount = 0
-  elif response and response.status_code == 429:
-    # Too Many Requests - back off significantly
-    retryTime = 60 
-    Log(WARNING, f'Rate limit exceeded (429). Waiting {retryTime} seconds...')
-    time.sleep(retryTime)
-    return DoRequest(url, parameters, retryTime, successCount, errorCount, retries)
-  else:
-    if retries == 0 or errorCount < retries:
-      errorCount += 1
-      successCount = 0
-      retryTime = min(retryTime * 2, 500)
-      if response is not None:
-        Log(WARNING, f'HTTP {response.status_code} {response.reason}, retrying in {retryTime} seconds')
-      else:
-        Log(WARNING, f'Request failed, retrying in {retryTime} seconds.')
-
-      time.sleep(retryTime)
-
-      return DoRequest(url, parameters, retryTime, successCount, errorCount, retries)
+    try:
+      response = session.get(url=url, params=parameters, timeout=DEFAULT_TIMEOUT)
+    except (requests.exceptions.RequestException, SSLError) as ex:
+      problem = f'{type(ex).__name__}'
     else:
-      Log(ERROR, 'No more retries available. Saving and exiting.')
-      sys.exit()
+      if response.status_code == 200:
+        return response
+      problem = f'HTTP {response.status_code} {response.reason}'
+      if response.status_code in (400, 401, 404):
+        Log(WARNING, f'{problem}, not retrying')
+        return None
+      if response.status_code == 429:
+        wait = max(wait, 60)
+      retry_after = response.headers.get('Retry-After', '')
+      if retry_after.isdigit():
+        wait = max(wait, int(retry_after))
 
-  return response
+    if retries > 0 and attempt > retries:
+      Log(ERROR, f'{problem}. No more retries available, skipping.')
+      return None
+
+    Log(WARNING, f'{problem}, retrying in {wait:.0f} seconds')
+    time.sleep(wait)
+    wait = min(wait * 2, 300)
 
 def SteamRequest(appID, retryTime, successRequestCount, errorRequestCount, retries, currency=DEFAULT_CURRENCY, language=DEFAULT_LANGUAGE):
   '''
@@ -175,22 +177,55 @@ def SteamRequest(appID, retryTime, successRequestCount, errorRequestCount, retri
 def SteamSpyRequest(appID, retryTime, successRequestCount, errorRequestCount, retries):
   '''
   Request and parse information about a Steam app using SteamSpy.
+
+  SteamSpy sometimes answers with an empty body, an HTML page (Cloudflare /
+  overload / maintenance) or a 429/5xx instead of JSON. Those cases are retried
+  with exponential backoff and, if they keep failing, the SteamSpy data is just
+  skipped for this app so the scrape keeps going (SteamSpy info is optional).
   '''
-  url = f"https://steamspy.com/api.php?request=appdetails&appid={appID}"
-  response = DoRequest(url, None, retryTime, successRequestCount, errorRequestCount, retries)
-  if response:
+  url = "https://steamspy.com/api.php"
+  parameters = {"request": "appdetails", "appid": appID}
+  attempts = max(1, retries if retries > 0 else DEFAULT_RETRIES)
+  wait = max(1.0, retryTime)
+
+  for attempt in range(1, attempts + 1):
+    response = None
     try:
-      data = response.json()
-      if data['developer'] != "":
-        return data
+      response = session.get(url=url, params=parameters, timeout=DEFAULT_TIMEOUT)
+    except (requests.exceptions.RequestException, SSLError) as ex:
+      problem = f'{type(ex).__name__}'
+    else:
+      if response.status_code == 200:
+        text = response.text.strip()
+        if text:
+          try:
+            data = response.json()
+            if isinstance(data, dict):
+              return data if data.get('developer') else None
+            problem = f'unexpected JSON type {type(data).__name__}'
+          except ValueError:
+            snippet = re.sub(r'\s+', ' ', text[:120])
+            problem = f'non-JSON body ({response.headers.get("Content-Type", "?")}): "{snippet}"'
+        else:
+          problem = 'empty body'
       else:
-        return None
-    except Exception as ex:
-      Log(EXCEPTION, f'An exception of type {ex} occurred. Traceback: {traceback.format_exc()}')
-      return None
-  else:
-    Log(ERROR, 'Bad response')
-    return None
+        problem = f'HTTP {response.status_code} {response.reason}'
+        if response.status_code == 404:
+          return None
+        if response.status_code == 429:
+          wait = max(wait, 60)
+        retry_after = response.headers.get('Retry-After', '')
+        if retry_after.isdigit():
+          wait = max(wait, int(retry_after))
+
+    if attempt < attempts:
+      Log(WARNING, f'SteamSpy {appID}: {problem}. Retry {attempt}/{attempts - 1} in {wait:.1f} seconds')
+      time.sleep(wait)
+      wait = min(wait * 2, 300)
+    else:
+      Log(WARNING, f'SteamSpy {appID}: {problem}. Skipping SteamSpy data for this app')
+
+  return None
 
 def ParseSteamGame(app):
   '''
@@ -203,8 +238,16 @@ def ParseSteamGame(app):
 
   if app['is_free'] or 'price_overview' not in app:
     game['price'] = 0.0
+    game['initial_price'] = 0.0
+    game['discount_percent'] = 0
   else:
-    game['price'] = PriceToFloat(app['price_overview']['final_formatted'])
+    price_overview = app['price_overview']
+    if 'final' in price_overview:
+      game['price'] = round(int(price_overview['final']) * 0.01, 2)
+    else:
+      game['price'] = PriceToFloat(price_overview['final_formatted'])
+    game['initial_price'] = round(int(price_overview['initial']) * 0.01, 2) if 'initial' in price_overview else game['price']
+    game['discount_percent'] = int(price_overview.get('discount_percent', 0) or 0)
 
   game['dlc_count'] = len(app['dlc']) if 'dlc' in app else 0
   game['detailed_description'] = app['detailed_description'].strip() if 'detailed_description' in app else ''
@@ -223,6 +266,11 @@ def ParseSteamGame(app):
   game['achievements'] = int(app['achievements']['total']) if 'achievements' in app else 0
   game['recommendations'] = app['recommendations']['total'] if 'recommendations' in app else 0
   game['notes'] = app['content_descriptors']['notes'] if 'content_descriptors' in app and app['content_descriptors']['notes'] is not None else ''
+  # Steam content descriptor ids (e.g. 1 = some nudity or sexual content, 2 = frequent violence or gore,
+  # 3 = adult only sexual content, 4 = frequent nudity or sexual content, 5 = general mature content).
+  game['content_descriptors'] = []
+  if 'content_descriptors' in app and app['content_descriptors'].get('ids'):
+    game['content_descriptors'] = [int(x) for x in app['content_descriptors']['ids']]
 
   game['supported_languages'] = []
   game['full_audio_languages'] = []
@@ -278,7 +326,14 @@ def ParseSteamGame(app):
   game['movies'] = []
   if 'movies' in app:
     for movie in app['movies']:
-      if 'mp4' in movie:
+      # Steam no longer serves direct mp4/webm files, only streams (HLS / DASH).
+      if movie.get('hls_h264'):
+        game['movies'].append(movie['hls_h264'])
+      elif movie.get('dash_h264'):
+        game['movies'].append(movie['dash_h264'])
+      elif movie.get('dash_av1'):
+        game['movies'].append(movie['dash_av1'])
+      elif 'mp4' in movie and movie['mp4'].get('max'):
         game['movies'].append(movie['mp4']['max'])
 
   game['detailed_description'] = SanitizeText(game['detailed_description'])
@@ -320,6 +375,164 @@ def LoadJSON(filename):
     sys.exit()
 
   return data
+
+def Now():
+  '''
+  Current UTC time in ISO 8601.
+  '''
+  return dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+def AddSteamSpyData(game, appID, args, previous=None):
+  '''
+  Add SteamSpy info to a game. If SteamSpy fails, keep the previous values (when refreshing) or use defaults.
+  '''
+  extra = SteamSpyRequest(appID, min(4, args.sleep), 0, 0, args.retries) if args.steamspy else None
+  if extra != None:
+    game['user_score'] = extra['userscore']
+    game['score_rank'] = extra['score_rank']
+    game['positive'] = extra['positive']
+    game['negative'] = extra['negative']
+    game['estimated_owners'] = extra['owners'].replace(',', '').replace('..', '-')
+    game['average_playtime_forever'] = extra['average_forever']
+    game['average_playtime_2weeks'] = extra['average_2weeks']
+    game['median_playtime_forever'] = extra['median_forever']
+    game['median_playtime_2weeks'] = extra['median_2weeks']
+    game['discount'] = extra['discount']
+    game['peak_ccu'] = extra['ccu']
+    game['tags'] = extra['tags']
+  elif previous is not None and all(key in previous for key in STEAMSPY_FIELDS):
+    for key in STEAMSPY_FIELDS:
+      game[key] = previous[key]
+  else:
+    game['user_score'] = 0
+    game['score_rank'] = ""
+    game['positive'] = 0
+    game['negative'] = 0
+    game['estimated_owners'] = "0 - 0"
+    game['average_playtime_forever'] = 0
+    game['average_playtime_2weeks'] = 0
+    game['median_playtime_forever'] = 0
+    game['median_playtime_2weeks'] = 0
+    game['discount'] = 0
+    game['peak_ccu'] = 0
+    game['tags'] = []
+
+def Refresh(dataset, args):
+  '''
+  Re-scrape the args.refresh games of the dataset that were checked longest ago, to keep prices, reviews,
+  owners, etc. up to date. Games without 'last_checked' (scraped by older versions) go first.
+  '''
+  if args.refresh <= 0 or len(dataset) == 0:
+    return 0
+
+  ordered = sorted(dataset.keys(), key=lambda appID: dataset[appID].get('last_checked', dataset[appID].get('last_updated', '')))
+  appIDs = ordered[:args.refresh]
+  Log(INFO, f'Refreshing {len(appIDs)} games')
+
+  refreshed = 0
+  consecutiveFailures = 0
+  total = len(appIDs)
+  try:
+    for count, appID in enumerate(appIDs, 1):
+      previous = dataset[appID]
+      app, reason, name = SteamRequest(appID, min(4, args.sleep), 0, 0, args.retries, args.currency, args.language)
+      if reason in TRANSIENT_REASONS:
+        consecutiveFailures += 1
+        if consecutiveFailures >= MAX_CONSECUTIVE_FAILURES:
+          Log(ERROR, f'{consecutiveFailures} consecutive failures, Steam seems unavailable. Stopping refresh.')
+          break
+      else:
+        consecutiveFailures = 0
+        game = None
+        if app:
+          try:
+            game = ParseSteamGame(app)
+          except Exception as ex:
+            Log(EXCEPTION, f'{appID}: error parsing ({type(ex).__name__}: {ex}), keeping old data')
+
+        if game is not None and game['release_date'] != '':
+          AddSteamSpyData(game, appID, args, previous)
+          game['last_updated'] = Now()
+          game['last_checked'] = game['last_updated']
+          dataset[appID] = game
+          refreshed += 1
+        else:
+          # Delisted, region locked, etc.: keep the old data, but move it to the back of the queue.
+          previous['last_checked'] = Now()
+
+        if args.autosave > 0 and refreshed > 0 and refreshed % args.autosave == 0:
+          SaveJSON(dataset, args.outfile, True)
+
+      time.sleep(args.sleep if random.random() > 0.1 else args.sleep * 2.0)
+      ProgressBar('Refreshing', count, total)
+  except KeyboardInterrupt:
+    pass
+
+  print('\r')
+  Log(INFO, f'{refreshed} games refreshed')
+  return refreshed
+
+def UpdateAIDisclosure(dataset, args):
+  '''
+  Update 'uses_ai' and 'ai_disclosure' (Steam's "AI Generated Content Disclosure") for every game of the
+  dataset. appdetails does not include it, so it is requested in batches with IStoreBrowseService/GetItems
+  (extra_details.content_survey_ai_notes). Games Steam does not return keep their previous values.
+  '''
+  appIDs = list(dataset.keys())
+  if len(appIDs) == 0:
+    return 0
+
+  Log(INFO, f'Updating AI disclosure of {len(appIDs)} games')
+  url = 'https://api.steampowered.com/IStoreBrowseService/GetItems/v1/'
+  updated = 0
+  withAI = 0
+  consecutiveFailures = 0
+  total = len(appIDs)
+  try:
+    for start in range(0, total, AI_BATCH_SIZE):
+      batch = appIDs[start:start + AI_BATCH_SIZE]
+      request = {
+        'ids': [{'appid': int(appID)} for appID in batch],
+        'context': {'language': 'english', 'country_code': args.currency.upper()},
+        'data_request': {'include_extra_details': True}
+      }
+      response = DoRequest(url, {'input_json': json.dumps(request)}, min(4, args.sleep), 0, 0, args.retries)
+      items = None
+      if response:
+        try:
+          items = response.json().get('response', {}).get('store_items')
+        except ValueError:
+          items = None
+
+      if items is None:
+        consecutiveFailures += 1
+        Log(WARNING, 'AI disclosure: bad response, skipping batch')
+        if consecutiveFailures >= MAX_CONSECUTIVE_FAILURES:
+          Log(ERROR, f'{consecutiveFailures} consecutive failures. Stopping AI disclosure update.')
+          break
+      else:
+        consecutiveFailures = 0
+        for item in items:
+          appID = str(item.get('appid', item.get('id', '')))
+          if appID not in dataset or item.get('success', 0) != 1:
+            continue
+          notes = (item.get('extra_details') or {}).get('content_survey_ai_notes') or ''
+          notes = SanitizeText(notes).strip()
+          dataset[appID]['uses_ai'] = notes != ''
+          dataset[appID]['ai_disclosure'] = notes
+          updated += 1
+          withAI += 1 if notes != '' else 0
+
+      time.sleep(args.sleep)
+      ProgressBar('AI disclosure', min(start + AI_BATCH_SIZE, total), total)
+  except KeyboardInterrupt:
+    pass
+
+  print('\r')
+  Log(INFO, f'AI disclosure updated for {updated} games, {withAI} of them disclose AI generated content')
+  if updated > 1000 and withAI == 0:
+    Log(WARNING, 'No game discloses AI: the Steam API may have changed, check UpdateAIDisclosure()')
+  return updated
 
 def Scraper(dataset, notreleased, discarded, args, steam_api_key, appIDs = None):
   '''
@@ -384,6 +597,7 @@ def Scraper(dataset, notreleased, discarded, args, steam_api_key, appIDs = None)
     gamesDiscarded = 0
     successRequestCount = 0
     errorRequestCount = 0
+    consecutiveFailures = 0
 
     random.shuffle(apps)
     total = len(apps)
@@ -395,38 +609,15 @@ def Scraper(dataset, notreleased, discarded, args, steam_api_key, appIDs = None)
           if args.released and appID in notreleased:
             continue
 
-          app, reason, name = SteamRequest(appID, min(4, args.sleep), successRequestCount, errorRequestCount, args.retries)
+          app, reason, name = SteamRequest(appID, min(4, args.sleep), successRequestCount, errorRequestCount, args.retries, args.currency, args.language)
+          if reason not in TRANSIENT_REASONS:
+            consecutiveFailures = 0
           if app:
             game = ParseSteamGame(app)
             if game['release_date'] != '':
-              if args.steamspy:
-                extra = SteamSpyRequest(appID, min(4, args.sleep), successRequestCount, errorRequestCount, args.retries)
-                if extra != None:
-                  game['user_score'] = extra['userscore']
-                  game['score_rank'] = extra['score_rank']
-                  game['positive'] = extra['positive']
-                  game['negative'] = extra['negative']
-                  game['estimated_owners'] = extra['owners'].replace(',', '').replace('..', '-')
-                  game['average_playtime_forever'] = extra['average_forever']
-                  game['average_playtime_2weeks'] = extra['average_2weeks']
-                  game['median_playtime_forever'] = extra['median_forever']
-                  game['median_playtime_2weeks'] = extra['median_2weeks']
-                  game['discount'] = extra['discount']
-                  game['peak_ccu'] = extra['ccu']
-                  game['tags'] = extra['tags']
-                else:
-                  game['user_score'] = 0
-                  game['score_rank'] = ""
-                  game['positive'] = 0
-                  game['negative'] = 0
-                  game['estimated_owners'] = "0 - 0"
-                  game['average_playtime_forever'] = 0
-                  game['average_playtime_2weeks'] = 0
-                  game['median_playtime_forever'] = 0
-                  game['median_playtime_2weeks'] = 0
-                  game['discount'] = 0
-                  game['peak_ccu'] = 0
-                  game['tags'] = []
+              AddSteamSpyData(game, appID, args)
+              game['last_updated'] = Now()
+              game['last_checked'] = game['last_updated']
 
               dataset[appID] = game
               gamesAdded += 1
@@ -445,6 +636,12 @@ def Scraper(dataset, notreleased, discarded, args, steam_api_key, appIDs = None)
                   SaveJSON(notreleased, NOTRELEASED_FILE, True)
 
               text = f"'{game['name']}' is not released yet"
+          elif reason in TRANSIENT_REASONS:
+            consecutiveFailures += 1
+            Log(WARNING, f'{appID}: {reason}, will retry in the next run')
+            if consecutiveFailures >= MAX_CONSECUTIVE_FAILURES:
+              Log(ERROR, f'{consecutiveFailures} consecutive failures, Steam seems unavailable. Saving and stopping.')
+              break
           else:
             discarded[appID] = {'name': name, 'reason': reason}
             gamesDiscarded += 1
@@ -456,7 +653,7 @@ def Scraper(dataset, notreleased, discarded, args, steam_api_key, appIDs = None)
         count += 1
         ProgressBar('Scraping', count, total)
     except KeyboardInterrupt:
-      pass
+      args.interrupted = True
 
     ProgressBar('Scraping', total, total)
     print('\r')
@@ -526,6 +723,8 @@ if __name__ == "__main__":
   parser.add_argument('-p', '--steamspy', type=str2bool, default=True,             help='Add SteamSpy info')
   parser.add_argument('-u', '--update',   type=str,   default='',               help='Update using APPIDs from a CSV file')
   parser.add_argument('-oa', '--only-applist', action='store_true',             help='Only use the applist file, do not update it from Steam')
+  parser.add_argument('-ai', '--ai',      type=str2bool, default=True,             help='Update the AI generated content disclosure of all games')
+  parser.add_argument('-R', '--refresh',  type=int,   default=DEFAULT_REFRESH,  help='Re-scrape the N games of the dataset checked longest ago (0 to deactivate)')
   args = parser.parse_args()
   random.seed(time.time())
 
@@ -559,6 +758,12 @@ if __name__ == "__main__":
     Log(INFO, f'Migrating {len(discarded)} discarded apps to new format')
     discarded = {appID: {'name': 'Unknown', 'reason': 'legacy'} for appID in discarded}
 
+  transient = [appID for appID, info in discarded.items() if isinstance(info, dict) and info.get('reason') in TRANSIENT_REASONS]
+  if transient:
+    Log(INFO, f'{len(transient)} apps discarded by temporary errors will be retried')
+    for appID in transient:
+      del discarded[appID]
+
   if notreleased is None:
     notreleased = []
 
@@ -579,11 +784,25 @@ if __name__ == "__main__":
       added, not_released, discarded_count = UpdateFromCSV(dataset, notreleased, discarded, args, STEAM_API_KEY)
   except (KeyboardInterrupt, SystemExit):
     added, not_released, discarded_count = (0, 0, 0) # Fallback if error occurs before Scraper starts
+    args.interrupted = True
+
+  refreshed = 0
+  if args.refresh > 0 and not getattr(args, 'interrupted', False):
+    try:
+      refreshed = Refresh(dataset, args)
+    except (KeyboardInterrupt, SystemExit):
+      args.interrupted = True
+
+  if args.ai and not getattr(args, 'interrupted', False):
+    try:
+      UpdateAIDisclosure(dataset, args)
+    except (KeyboardInterrupt, SystemExit):
+      pass
 
   end_time = time.time()
   duration = end_time - start_time
   
-  if added > 0 or not_released > 0 or discarded_count > 0:
+  if added > 0 or not_released > 0 or discarded_count > 0 or refreshed > 0:
     growth = (added / (len(dataset) - added) * 100) if (len(dataset) - added) > 0 else 100
 
     print('\n' + '='*50)
@@ -595,6 +814,7 @@ if __name__ == "__main__":
     print(f" New games:       {added} (+{growth:.2f}% growth)")
     print(f" Not released:    {not_released}")
     print(f" Discarded:       {discarded_count}")
+    print(f" Refreshed:       {refreshed}")
     print('-'*50)
     print(f" TOTAL DATABASE STATS")
     print('-'*50)
